@@ -334,6 +334,104 @@ namespace PadForge.Tests
             Assert.False(eq.Active);
         }
 
+        [Fact]
+        public void Eq_UnchangedBands_PreservesFilterState()
+        {
+            static EqBand[] MakeBands() => new[]
+            {
+                new EqBand { Type = EqBandType.LowShelf, FrequencyHz = 95, GainDb = 6f, Q = 0.71f },
+                new EqBand { Type = EqBandType.HighShelf, FrequencyHz = 6500, GainDb = -4.5f, Q = 0.71f },
+            };
+
+            var a = new ParametricEqStage();
+            var b = new ParametricEqStage();
+            a.SetBands(MakeBands(), Rate);
+            b.SetBands(MakeBands(), Rate);
+
+            const int block = 1024;
+            var bufA = new float[block * 2];
+            var bufB = new float[block * 2];
+            for (int i = 0; i < block; i++)
+            {
+                float s = (float)(0.4 * Math.Sin(2 * Math.PI * 80.0 * i / Rate));
+                bufA[i * 2] = bufA[i * 2 + 1] = bufB[i * 2] = bufB[i * 2 + 1] = s;
+            }
+            a.Process(bufA, block);
+            b.Process(bufB, block);
+
+            // Simulate ReconcileOnWorker calling SetBands with a freshly decoded identical list.
+            b.SetBands(MakeBands(), Rate);
+
+            for (int i = 0; i < block; i++)
+            {
+                float s = (float)(0.4 * Math.Sin(2 * Math.PI * 80.0 * (i + block) / Rate));
+                bufA[i * 2] = bufA[i * 2 + 1] = bufB[i * 2] = bufB[i * 2 + 1] = s;
+            }
+            a.Process(bufA, block);
+            b.Process(bufB, block);
+
+            Assert.Equal(bufA, bufB);
+        }
+
+        [Theory]
+        [InlineData(EqBandType.LowShelf, 95f, 15f, 10f)]
+        [InlineData(EqBandType.HighShelf, 6500f, 15f, 10f)]
+        [InlineData(EqBandType.LowShelf, 100f, 6f, 0.707f)]
+        [InlineData(EqBandType.HighShelf, 8000f, -6f, 0.707f)]
+        public void Eq_ShelfWithHighQ_NeverProducesNaN_AndMatchesCurve(EqBandType type, float fc, float gainDb, float q)
+        {
+            var bands = new[] { new EqBand { Type = type, FrequencyHz = fc, GainDb = gainDb, Q = q } };
+            var eq = new ParametricEqStage();
+            eq.SetBands(bands, Rate);
+
+            double testHz = type == EqBandType.LowShelf ? 30.0 : 14000.0;
+            const int n = 48000;
+            var buf = new float[n * 2];
+            for (int i = 0; i < n; i++)
+            {
+                float s = (float)(0.1 * Math.Sin(2 * Math.PI * testHz * i / Rate));
+                buf[i * 2] = buf[i * 2 + 1] = s;
+            }
+            eq.Process(buf, n);
+
+            Assert.All(buf, s => Assert.True(float.IsFinite(s)));
+            double sum = 0;
+            int cnt = 0;
+            for (int i = n / 2; i < n; i++) { sum += buf[i * 2] * buf[i * 2]; cnt++; }
+            double measuredGain = Math.Sqrt(sum / cnt) / (0.1 / Math.Sqrt(2.0));
+            double expectedGain = EqResponse.Magnitude(bands[0], testHz, Rate);
+            double errDb = Math.Abs(20.0 * Math.Log10(measuredGain / expectedGain));
+            Assert.True(errDb < 0.25, $"shelf mismatch: measured={measuredGain:F4} expected={expectedGain:F4} err={errDb:F2} dB");
+        }
+
+        [Fact]
+        public void Eq_LiveBandChange_CrossfadesSmoothly()
+        {
+            var eq = new ParametricEqStage();
+            eq.SetBands(new[] { new EqBand { Type = EqBandType.LowShelf, FrequencyHz = 100, GainDb = 6f, Q = 0.71f } }, Rate);
+
+            const int block = 2048;
+            var buf = new float[block * 2];
+            for (int i = 0; i < block; i++)
+            {
+                float s = (float)(0.4 * Math.Sin(2 * Math.PI * 80.0 * i / Rate));
+                buf[i * 2] = buf[i * 2 + 1] = s;
+            }
+            eq.Process(buf, block);
+            float lastSample = buf[(block - 1) * 2];
+
+            eq.SetBands(new[] { new EqBand { Type = EqBandType.LowShelf, FrequencyHz = 100, GainDb = -6f, Q = 0.71f } }, Rate);
+            for (int i = 0; i < block; i++)
+            {
+                float s = (float)(0.4 * Math.Sin(2 * Math.PI * 80.0 * (i + block) / Rate));
+                buf[i * 2] = buf[i * 2 + 1] = s;
+            }
+            eq.Process(buf, block);
+            Assert.All(buf, s => Assert.True(float.IsFinite(s)));
+            float jump = Math.Abs(buf[0] - lastSample);
+            Assert.True(jump < 0.05f, $"unexpected click jump={jump:F4}");
+        }
+
         // ───────────────────────── limiter ─────────────────────────
 
         /// <summary>THE GUARANTEE. The ceiling is never exceeded, on any

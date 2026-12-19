@@ -272,94 +272,295 @@ namespace PadForge.Common.Input
         };
     }
 
-    /// <summary>Parametric EQ over NAudio's RBJ-cookbook
-    /// <see cref="BiQuadFilter"/>, which already ships in NAudio.Core and is
-    /// already attributed. Two filter instances per band, one per channel,
-    /// because a biquad carries per-channel state.
+    /// <summary>Double-precision Direct Form II Transposed biquad using the
+    /// exact Q-based RBJ Audio EQ Cookbook formulas shared with
+    /// <see cref="EqResponse.Magnitude"/>.
     ///
-    /// <para>Coefficients are built into a NEW array off the audio thread and
-    /// swapped by reference, so a band edit can never tear a filter mid-frame
-    /// or click from a half-applied coefficient set.</para></summary>
+    /// <para>Replaces NAudio's <c>BiQuadFilter</c>, whose LowShelf/HighShelf
+    /// third parameter is shelf slope (S) rather than Q: passing Q &gt; 1 with
+    /// shelf boost mismatched the plotted curve and could even produce NaN
+    /// inside <c>sqrt((A + 1/A)*(1/S - 1) + 2)</c>.</para></summary>
+    internal sealed class BiquadDF2T
+    {
+        private readonly double _b0, _b1, _b2, _a1, _a2;
+        private double _z1, _z2;
+
+        public BiquadDF2T(EqBandType type, int sampleRate, float freqHz, float qVal, float gainDb)
+        {
+            double f = Math.Clamp(freqHz, 10f, EqBand.MaxFrequencyHz(sampleRate));
+            double q = Math.Clamp(qVal, 0.05f, 20f);
+            double w0 = 2.0 * Math.PI * f / sampleRate;
+            double alpha = Math.Sin(w0) / (2.0 * q);
+            double cw = Math.Cos(w0);
+            double A = Math.Pow(10.0, Math.Clamp(gainDb, -30f, 30f) / 40.0);
+            double b0, b1, b2, a0, a1, a2;
+
+            switch (type)
+            {
+                case EqBandType.LowShelf:
+                {
+                    double s = 2.0 * Math.Sqrt(A) * alpha;
+                    b0 = A * ((A + 1.0) - (A - 1.0) * cw + s);
+                    b1 = 2.0 * A * ((A - 1.0) - (A + 1.0) * cw);
+                    b2 = A * ((A + 1.0) - (A - 1.0) * cw - s);
+                    a0 = (A + 1.0) + (A - 1.0) * cw + s;
+                    a1 = -2.0 * ((A - 1.0) + (A + 1.0) * cw);
+                    a2 = (A + 1.0) + (A - 1.0) * cw - s;
+                    break;
+                }
+                case EqBandType.HighShelf:
+                {
+                    double s = 2.0 * Math.Sqrt(A) * alpha;
+                    b0 = A * ((A + 1.0) + (A - 1.0) * cw + s);
+                    b1 = -2.0 * A * ((A - 1.0) + (A + 1.0) * cw);
+                    b2 = A * ((A + 1.0) + (A - 1.0) * cw - s);
+                    a0 = (A + 1.0) - (A - 1.0) * cw + s;
+                    a1 = 2.0 * ((A - 1.0) - (A + 1.0) * cw);
+                    a2 = (A + 1.0) - (A - 1.0) * cw - s;
+                    break;
+                }
+                case EqBandType.LowPass:
+                    b0 = (1.0 - cw) * 0.5; b1 = 1.0 - cw; b2 = b0;
+                    a0 = 1.0 + alpha; a1 = -2.0 * cw; a2 = 1.0 - alpha;
+                    break;
+                case EqBandType.HighPass:
+                    b0 = (1.0 + cw) * 0.5; b1 = -(1.0 + cw); b2 = b0;
+                    a0 = 1.0 + alpha; a1 = -2.0 * cw; a2 = 1.0 - alpha;
+                    break;
+                case EqBandType.Notch:
+                    b0 = 1.0; b1 = -2.0 * cw; b2 = 1.0;
+                    a0 = 1.0 + alpha; a1 = -2.0 * cw; a2 = 1.0 - alpha;
+                    break;
+                default: // Peaking
+                    b0 = 1.0 + alpha * A; b1 = -2.0 * cw; b2 = 1.0 - alpha * A;
+                    a0 = 1.0 + alpha / A; a1 = -2.0 * cw; a2 = 1.0 - alpha / A;
+                    break;
+            }
+
+            if (Math.Abs(a0) < 1e-18 || !double.IsFinite(a0))
+            {
+                _b0 = 1.0; _b1 = 0.0; _b2 = 0.0; _a1 = 0.0; _a2 = 0.0;
+            }
+            else
+            {
+                double inv = 1.0 / a0;
+                _b0 = b0 * inv;
+                _b1 = b1 * inv;
+                _b2 = b2 * inv;
+                _a1 = a1 * inv;
+                _a2 = a2 * inv;
+            }
+        }
+
+        public double ProcessSample(double x)
+        {
+            if (!double.IsFinite(x)) x = 0.0;
+            double y = _b0 * x + _z1;
+            _z1 = _b1 * x - _a1 * y + _z2;
+            _z2 = _b2 * x - _a2 * y;
+            if (!double.IsFinite(y))
+            {
+                _z1 = 0.0;
+                _z2 = 0.0;
+                return 0.0;
+            }
+            return y;
+        }
+
+        public void FlushState()
+        {
+            if (!double.IsFinite(_z1) || Math.Abs(_z1) < 1e-24) _z1 = 0.0;
+            if (!double.IsFinite(_z2) || Math.Abs(_z2) < 1e-24) _z2 = 0.0;
+        }
+
+        public void Reset() { _z1 = 0.0; _z2 = 0.0; }
+    }
+
+    /// <summary>Parametric EQ over double-precision Q-based RBJ biquads.
+    ///
+    /// <para>Two filter instances per band, one per channel, because a biquad
+    /// carries per-channel state. Unchanged band configurations return without
+    /// rebuilding filters (fixing periodic pops triggered by config reconcile
+    /// ticks), and genuine edits crossfade smoothly over ~5 ms.</para></summary>
     internal sealed class ParametricEqStage : IMirrorStage
     {
         private sealed class Compiled
         {
-            public BiQuadFilter[] L = Array.Empty<BiQuadFilter>();
-            public BiQuadFilter[] R = Array.Empty<BiQuadFilter>();
+            public BiquadDF2T[] L = Array.Empty<BiquadDF2T>();
+            public BiquadDF2T[] R = Array.Empty<BiquadDF2T>();
+            public int SampleRate;
+            public bool ForceImmediate;
         }
 
-        private volatile Compiled _c = new Compiled();
+        private static readonly Compiled EmptyBank = new();
 
-        public bool Active => _c.L.Length > 0;
+        private Compiled _active = EmptyBank;
+        private volatile Compiled _fadeFrom;
+        private volatile Compiled _pending;
+        private int _fadeLeft;
+        private int _fadeLen;
+        private volatile bool _hasActive;
 
-        public void SetBands(IReadOnlyList<EqBand> bands, int sampleRate)
-        {
-            // Kept so Reset can rebuild from them. The list is cloned by the
-            // caller's decode and never mutated after, so holding it is safe.
-            _bands = bands;
-            _rate = sampleRate;
-            if (bands == null || bands.Count == 0 || sampleRate < 1)
-            {
-                _c = new Compiled();
-                return;
-            }
-            var l = new List<BiQuadFilter>(bands.Count);
-            var r = new List<BiQuadFilter>(bands.Count);
-            foreach (var b in bands)
-            {
-                if (b == null || !b.Enabled) continue;
-                // A band at or above Nyquist is not a filter, it is an
-                // exception waiting to happen inside the cookbook math.
-                float f = Math.Clamp(b.FrequencyHz, 10f, EqBand.MaxFrequencyHz(sampleRate));
-                float q = Math.Clamp(b.Q, 0.05f, 20f);
-                float gain = Math.Clamp(b.GainDb, -30f, 30f);
-                // Peaking and shelves are the only types that take gain; the
-                // pass and notch types would silently ignore it.
-                if (b.Type is EqBandType.Peaking or EqBandType.LowShelf or EqBandType.HighShelf
-                    && Math.Abs(gain) < 0.01f)
-                    continue;   // a 0 dB peak is the identity, so do not pay for it
-                l.Add(Make(b.Type, sampleRate, f, q, gain));
-                r.Add(Make(b.Type, sampleRate, f, q, gain));
-            }
-            _c = new Compiled { L = l.ToArray(), R = r.ToArray() };
-        }
-
-        private static BiQuadFilter Make(EqBandType t, int rate, float f, float q, float gainDb)
-            => t switch
-            {
-                EqBandType.LowShelf => BiQuadFilter.LowShelf(rate, f, q, gainDb),
-                EqBandType.HighShelf => BiQuadFilter.HighShelf(rate, f, q, gainDb),
-                EqBandType.HighPass => BiQuadFilter.HighPassFilter(rate, f, q),
-                EqBandType.LowPass => BiQuadFilter.LowPassFilter(rate, f, q),
-                EqBandType.Notch => BiQuadFilter.NotchFilter(rate, f, q),
-                _ => BiQuadFilter.PeakingEQ(rate, f, q, gainDb),
-            };
-
+        private string _signature = string.Empty;
         private IReadOnlyList<EqBand> _bands;
         private int _rate;
 
+        public bool Active => _hasActive || _fadeFrom != null;
+
+        private static string BuildSignature(IReadOnlyList<EqBand> bands, int sampleRate)
+        {
+            if (bands == null || bands.Count == 0 || sampleRate < 1) return sampleRate + "|";
+            var sb = new System.Text.StringBuilder(bands.Count * 24);
+            sb.Append(sampleRate).Append('|');
+            foreach (var b in bands)
+            {
+                if (b == null || !b.Enabled) continue;
+                float f = Math.Clamp(b.FrequencyHz, 10f, EqBand.MaxFrequencyHz(sampleRate));
+                float q = Math.Clamp(b.Q, 0.05f, 20f);
+                float gain = Math.Clamp(b.GainDb, -30f, 30f);
+                if (b.Type is EqBandType.Peaking or EqBandType.LowShelf or EqBandType.HighShelf
+                    && Math.Abs(gain) < 0.01f)
+                    continue;
+                sb.Append((int)b.Type).Append(':')
+                  .Append(f.ToString("R", CultureInfo.InvariantCulture)).Append(':')
+                  .Append(gain.ToString("R", CultureInfo.InvariantCulture)).Append(':')
+                  .Append(q.ToString("R", CultureInfo.InvariantCulture)).Append(';');
+            }
+            return sb.ToString();
+        }
+
+        public void SetBands(IReadOnlyList<EqBand> bands, int sampleRate)
+            => SetBandsInternal(bands, sampleRate, forceRebuild: false);
+
+        private void SetBandsInternal(IReadOnlyList<EqBand> bands, int sampleRate, bool forceRebuild)
+        {
+            string sig = BuildSignature(bands, sampleRate);
+            _bands = bands;
+            _rate = sampleRate;
+
+            if (!forceRebuild && string.Equals(sig, _signature, StringComparison.Ordinal))
+                return;
+            _signature = sig;
+
+            if (bands == null || bands.Count == 0 || sampleRate < 1)
+            {
+                _hasActive = false;
+                _pending = new Compiled { SampleRate = Math.Max(sampleRate, 1), ForceImmediate = forceRebuild };
+                return;
+            }
+            var l = new List<BiquadDF2T>(bands.Count);
+            var r = new List<BiquadDF2T>(bands.Count);
+            foreach (var b in bands)
+            {
+                if (b == null || !b.Enabled) continue;
+                float f = Math.Clamp(b.FrequencyHz, 10f, EqBand.MaxFrequencyHz(sampleRate));
+                float q = Math.Clamp(b.Q, 0.05f, 20f);
+                float gain = Math.Clamp(b.GainDb, -30f, 30f);
+                if (b.Type is EqBandType.Peaking or EqBandType.LowShelf or EqBandType.HighShelf
+                    && Math.Abs(gain) < 0.01f)
+                    continue;   // a 0 dB peak/shelf is the identity, so do not pay for it
+                l.Add(new BiquadDF2T(b.Type, sampleRate, f, q, gain));
+                r.Add(new BiquadDF2T(b.Type, sampleRate, f, q, gain));
+            }
+            _hasActive = l.Count > 0;
+            _pending = new Compiled
+            {
+                L = l.ToArray(),
+                R = r.ToArray(),
+                SampleRate = sampleRate,
+                ForceImmediate = forceRebuild,
+            };
+        }
+
         public void Reset()
         {
-            // BiQuadFilter exposes no history reset and its state is private,
-            // so the only way to drop the history is to build new filters.
-            // Carrying the SAME instances into a new Compiled, which is what
-            // this did, carried their history with them and reset nothing at
-            // all while reading as though it had.
-            if (_bands != null) SetBands(_bands, _rate);
+            if (_bands != null && _rate >= 1)
+                SetBandsInternal(_bands, _rate, forceRebuild: true);
         }
 
         public void Process(Span<float> buf, int frames)
         {
-            var c = _c;
-            var fl = c.L; var fr = c.R;
-            if (fl.Length == 0) return;
+            var next = System.Threading.Interlocked.Exchange(ref _pending, null);
+            if (next != null)
+            {
+                var prev = _active;
+                _active = next;
+                bool worthFading = !next.ForceImmediate
+                    && (prev.L.Length > 0 || next.L.Length > 0)
+                    && !ReferenceEquals(prev, EmptyBank);
+                if (worthFading)
+                {
+                    _fadeFrom = prev;
+                    _fadeLen = Math.Max(64, (next.SampleRate > 0 ? next.SampleRate : EqBand.MirrorSampleRate) / 200);
+                    _fadeLeft = _fadeLen;
+                }
+                else
+                {
+                    _fadeFrom = null;
+                    _fadeLeft = 0;
+                }
+            }
+
+            var cur = _active;
+            var old = _fadeFrom;
+            var fl = cur.L;
+            var fr = cur.R;
+
+            if (old == null)
+            {
+                if (fl.Length == 0) return;
+                for (int i = 0, n = frames * 2; i < n; i += 2)
+                {
+                    double l = buf[i], r = buf[i + 1];
+                    for (int b = 0; b < fl.Length; b++) l = fl[b].ProcessSample(l);
+                    for (int b = 0; b < fr.Length; b++) r = fr[b].ProcessSample(r);
+                    buf[i] = (float)l;
+                    buf[i + 1] = (float)r;
+                }
+                for (int b = 0; b < fl.Length; b++) { fl[b].FlushState(); fr[b].FlushState(); }
+                return;
+            }
+
+            var ofl = old.L;
+            var ofr = old.R;
+            int fadeLeft = _fadeLeft;
+            int fadeLen = _fadeLen > 0 ? _fadeLen : 240;
+
             for (int i = 0, n = frames * 2; i < n; i += 2)
             {
-                float l = buf[i], r = buf[i + 1];
-                for (int b = 0; b < fl.Length; b++) l = fl[b].Transform(l);
-                for (int b = 0; b < fr.Length; b++) r = fr[b].Transform(r);
-                buf[i] = l;
-                buf[i + 1] = r;
+                double xl = buf[i], xr = buf[i + 1];
+                double nl = xl, nr = xr;
+                for (int b = 0; b < fl.Length; b++) nl = fl[b].ProcessSample(nl);
+                for (int b = 0; b < fr.Length; b++) nr = fr[b].ProcessSample(nr);
+
+                if (fadeLeft > 0)
+                {
+                    double ol = xl, orr = xr;
+                    for (int b = 0; b < ofl.Length; b++) ol = ofl[b].ProcessSample(ol);
+                    for (int b = 0; b < ofr.Length; b++) orr = ofr[b].ProcessSample(orr);
+
+                    double t = 1.0 - (double)fadeLeft / fadeLen;
+                    buf[i] = (float)(ol * (1.0 - t) + nl * t);
+                    buf[i + 1] = (float)(orr * (1.0 - t) + nr * t);
+                    fadeLeft--;
+                }
+                else
+                {
+                    buf[i] = (float)nl;
+                    buf[i + 1] = (float)nr;
+                }
+            }
+
+            for (int b = 0; b < fl.Length; b++) { fl[b].FlushState(); fr[b].FlushState(); }
+            if (fadeLeft <= 0)
+            {
+                _fadeLeft = 0;
+                _fadeFrom = null;
+            }
+            else
+            {
+                _fadeLeft = fadeLeft;
+                for (int b = 0; b < ofl.Length; b++) { ofl[b].FlushState(); ofr[b].FlushState(); }
             }
         }
     }
@@ -403,6 +604,8 @@ namespace PadForge.Common.Input
             for (int i = 0, n = frames * 2; i < n; i += 2)
             {
                 float l = buf[i], r = buf[i + 1];
+                if (!float.IsFinite(l)) l = 0f;
+                if (!float.IsFinite(r)) r = 0f;
                 float peak = Math.Max(Math.Abs(l), Math.Abs(r));
                 // Attack fast toward a rising peak, release slowly.
                 env += (peak > env ? atk : rel) * (peak - env);
